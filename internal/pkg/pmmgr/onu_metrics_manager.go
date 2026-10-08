@@ -1268,7 +1268,7 @@ func (mm *OnuMetricsManager) publishMetrics(ctx context.Context, metricInfo []*v
 	ke.Type = voltha.KpiEventType_slice
 	ke.Ts = float64(ts)
 
-	if err := mm.pDeviceHandler.GetEventProxy().SendKpiEvent(ctx, "STATS_PUBLISH_EVENT", &ke, voltha.EventCategory_EQUIPMENT, voltha.EventSubCategory_ONU, ts); err != nil {
+	if err := mm.pDeviceHandler.GetEventProxy().SendKpiEventwithKey(ctx, "STATS_PUBLISH_EVENT", &ke, voltha.EventCategory_EQUIPMENT, voltha.EventSubCategory_ONU, ts, mm.deviceID); err != nil {
 		logger.Errorw(ctx, "failed-to-send-pon-stats", log.Fields{"device-id": mm.deviceID, "err": err})
 	}
 }
@@ -2878,11 +2878,9 @@ func (mm *OnuMetricsManager) populateEnhancedFecHistoryMetrics(ctx context.Conte
 	}
 	if meInstance != nil {
 		select {
-		case _, ok := <-mm.pDeviceHandler.GetDeviceDeleteCommChan(ctx):
-			if !ok {
-				logger.Warnw(ctx, "Deleting the device, stopping enhanced FEC history metrics collection for the device ", log.Fields{"device-id": mm.deviceID})
-				return fmt.Errorf("deleting the device, stopping enhanced FEC history metrics collection for the device %v", mm.deviceID)
-			}
+		case <-mm.pDeviceHandler.GetDeviceContext().Done():
+			logger.Warnw(ctx, "Deleting the device, stopping enhanced FEC history metrics collection for the device ", log.Fields{"device-id": mm.deviceID})
+			return fmt.Errorf("deleting the device, stopping enhanced FEC history metrics collection for the device %v", mm.deviceID)
 		case meAttributes = <-func() chan me.AttributeValueMap {
 			if isCurrent {
 				return mm.opticalMetricsChan
@@ -2892,7 +2890,7 @@ func (mm *OnuMetricsManager) populateEnhancedFecHistoryMetrics(ctx context.Conte
 			logger.Debugw(ctx, "received enhanced fec history data metrics",
 				log.Fields{"device-id": mm.deviceID, "entityID": entityID, "isCurrent": isCurrent})
 		case <-time.After(mm.pOnuDeviceEntry.GetDevOmciCC().GetMaxOmciTimeoutWithRetries() * time.Second):
-			logger.Errorw(ctx, "timeout waiting for omci-get response for enhanced fec history data",
+			logger.Debugw(ctx, "timeout waiting for omci-get response for enhanced fec history data",
 				log.Fields{"device-id": mm.deviceID, "entityID": entityID})
 			return fmt.Errorf("timeout-during-l2-pm-collection-for-enhanced-fec-history-%v", mm.deviceID)
 		}
@@ -3324,7 +3322,7 @@ func (mm *OnuMetricsManager) publishMetrics64(ctx context.Context, metricInfo []
 	ke.SliceData = metricInfo
 	ke.Type = voltha.KpiEventType_slice
 	ke.Ts = float64(ts)
-	if err := mm.pDeviceHandler.GetEventProxy().SendKpiEvent3(ctx, "STATS_PUBLISH_EVENT", &ke, voltha.EventCategory_EQUIPMENT, voltha.EventSubCategory_ONU, ts); err != nil {
+	if err := mm.pDeviceHandler.GetEventProxy().SendKpiEvent3withKey(ctx, "STATS_PUBLISH_EVENT", &ke, voltha.EventCategory_EQUIPMENT, voltha.EventSubCategory_ONU, ts, mm.deviceID); err != nil {
 		logger.Errorw(ctx, "failed-to-send-pon-stats", log.Fields{"device-id": mm.deviceID, "err": err})
 	}
 }
