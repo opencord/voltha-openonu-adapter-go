@@ -515,13 +515,7 @@ func (oo *OnuDeviceEntry) enterExaminingMdsSuccessState(ctx context.Context, e *
 		for _, uniPort := range *oo.baseDeviceHandler.GetUniEntityMap() {
 			// only if this port was enabled for use by the operator at startup
 			if (1<<uniPort.UniID)&oo.baseDeviceHandler.GetUniPortMask() == (1 << uniPort.UniID) {
-				if !oo.baseDeviceHandler.GetFlowMonitoringIsRunning(uniPort.UniID) {
-					uniID := uniPort.UniID
-					oo.baseDeviceHandler.RunTrackedRoutine(ctx, "PerOnuFlowHandlerRoutine-mibSync", func(rCtx context.Context) {
-						oo.baseDeviceHandler.PerOnuFlowHandlerRoutine(uniID)
-					})
-
-				}
+				oo.baseDeviceHandler.StartPerOnuFlowHandlerRoutine(ctx, uniPort.UniID)
 			}
 		}
 		oo.MutexPersOnuConfig.RLock()
