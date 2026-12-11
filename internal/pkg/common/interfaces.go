@@ -143,7 +143,7 @@ type IdeviceHandler interface {
 	SendDeviceUpdateFailedEvent(context.Context, string, int64, OnuFailureErrorCode, string)
 	// SendDeviceDBUpdateFailureEvent sends device DB update failure event
 	SendDeviceDBUpdateFailureEvent(context.Context, string, int64, OnuFailureErrorCode, string)
-	PerOnuFlowHandlerRoutine(uniID uint8)
+	StartPerOnuFlowHandlerRoutine(ctx context.Context, uniID uint8)
 	GetDeviceContext() context.Context
 	RunTrackedRoutine(ctx context.Context, name string, fn func(context.Context)) bool
 	GetSkipOnuConfigEnabled() bool

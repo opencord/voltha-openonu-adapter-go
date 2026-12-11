@@ -206,8 +206,9 @@ type deviceHandler struct {
 	parentID         string
 
 	flowCbChan                     []chan FlowCb
-	stopFlowMonitoringRoutine      []chan bool // length of slice equal to number of uni ports
-	isFlowMonitoringRoutineActive  []bool      // length of slice equal to number of uni ports
+	stopFlowMonitoringRoutine      []chan bool     // length of slice equal to number of uni ports
+	isFlowMonitoringRoutineActive  []bool          // length of slice equal to number of uni ports
+	flowMonitoringRoutineDone      []chan struct{} // closed when the per-UNI flow worker exits
 	reconcileExpiryComplete        time.Duration
 	reconcileExpiryVlanConfig      time.Duration
 	lockDevice                     sync.RWMutex
@@ -2708,17 +2709,31 @@ func (dh *deviceHandler) UpdateInterface(ctx context.Context) error {
 			return err
 		}
 
-		for _, uni := range dh.uniEntityMap {
-			if dh.GetFlowMonitoringIsRunning(uni.UniID) {
-				select {
-				case dh.stopFlowMonitoringRoutine[uni.UniID] <- true:
-					logger.Debugw(ctx, "sent stop signal to self flow monitoring routine", log.Fields{"device-id": dh.DeviceID, "uni-id": uni.UniID})
-				default:
+		// stop flow monitoring routines only when reboot optimization is enabled
+		if dh.GetDeviceTechProfOnReboot() {
+			for _, uni := range dh.uniEntityMap {
+				if dh.GetFlowMonitoringIsRunning(uni.UniID) {
+					select {
+					case dh.stopFlowMonitoringRoutine[uni.UniID] <- true:
+						logger.Debugw(ctx, "sent stop signal to self flow monitoring routine", log.Fields{"device-id": dh.DeviceID, "uni-id": uni.UniID})
+					default:
 
-					logger.Warnw(ctx, "stopFlowMonitoringRoutine channel already closed", log.Fields{"device-id": dh.DeviceID, "uni-id": uni.UniID})
+						logger.Warnw(ctx, "stopFlowMonitoringRoutine channel already closed", log.Fields{"device-id": dh.DeviceID, "uni-id": uni.UniID})
+					}
+					// ONU-up must not see a stale active flag, otherwise it skips starting a new worker
+					dh.mutexFlowMonitoringRoutineFlag.RLock()
+					done := dh.flowMonitoringRoutineDone[uni.UniID]
+					dh.mutexFlowMonitoringRoutineFlag.RUnlock()
+					if done != nil {
+						select {
+						case <-done:
+							logger.Debugw(ctx, "flow monitoring routine stopped", log.Fields{"device-id": dh.DeviceID, "uni-id": uni.UniID})
+						case <-dh.deviceCtx.Done():
+						}
+					}
+				} else {
+					logger.Warnw(ctx, "stopFlowMonitoringRoutine channel failed to send", log.Fields{"device-id": dh.DeviceID, "uni-id": uni.UniID})
 				}
-			} else {
-				logger.Warnw(ctx, "stopFlowMonitoringRoutine channel failed to send", log.Fields{"device-id": dh.DeviceID, "uni-id": uni.UniID})
 			}
 		}
 
@@ -3039,12 +3054,7 @@ func (dh *deviceHandler) processMibDownloadDoneEvent(ctx context.Context, devEve
 	for _, uniPort := range dh.uniEntityMap {
 		// only if this port was enabled for use by the operator at startup
 		if (1<<uniPort.UniID)&dh.pOpenOnuAc.config.UniPortMask == (1 << uniPort.UniID) {
-			if !dh.GetFlowMonitoringIsRunning(uniPort.UniID) {
-				portID := uniPort.UniID // capture for closure
-				dh.runTrackedRoutine(ctx, "PerOnuFlowHandlerRoutine", func(rCtx context.Context) {
-					dh.PerOnuFlowHandlerRoutine(portID)
-				})
-			}
+			dh.StartPerOnuFlowHandlerRoutine(ctx, uniPort.UniID)
 		}
 	}
 
@@ -3394,16 +3404,21 @@ func (dh *deviceHandler) AddAllUniPorts(ctx context.Context) {
 	//Note: For the moment is is not required to include the (newly added) POTS ports into the range
 	//  of flowCall or reconcile channels. But some sort of flow and reconcile processing might get necessary
 	//  also for the POTS ports, so we include them already for future usage - should anyway do no great harm
-	dh.flowCbChan = make([]chan FlowCb, uniCnt)
-	dh.stopFlowMonitoringRoutine = make([]chan bool, uniCnt)
-	dh.isFlowMonitoringRoutineActive = make([]bool, uniCnt)
+
+	// Reuse the existing flow callback channels when reboot optimization is enabled.
+	if dh.flowCbChan == nil {
+		dh.flowCbChan = make([]chan FlowCb, uniCnt)
+		dh.stopFlowMonitoringRoutine = make([]chan bool, uniCnt)
+		dh.isFlowMonitoringRoutineActive = make([]bool, uniCnt)
+		dh.flowMonitoringRoutineDone = make([]chan struct{}, uniCnt)
+		for i := 0; i < int(uniCnt); i++ {
+			dh.flowCbChan[i] = make(chan FlowCb, dh.pOpenOnuAc.config.MaxConcurrentFlowsPerUni)
+			dh.stopFlowMonitoringRoutine[i] = make(chan bool, 1)
+		}
+	}
 	//chUniVlanConfigReconcilingDone needs to have the capacity of all UniPorts as flow reconcile may run parallel for all of them
 	dh.chUniVlanConfigReconcilingDone = make(chan uint16, uniCnt)
 	dh.chUniVlanConfigOnRebootDone = make(chan uint16, uniCnt)
-	for i := 0; i < int(uniCnt); i++ {
-		dh.flowCbChan[i] = make(chan FlowCb, dh.pOpenOnuAc.config.MaxConcurrentFlowsPerUni)
-		dh.stopFlowMonitoringRoutine[i] = make(chan bool, 1)
-	}
 }
 
 // EnableUniPortStateUpdate enables UniPortState and update core port state accordingly
@@ -4938,11 +4953,32 @@ func (dh *deviceHandler) StartAlarmManager(ctx context.Context) {
 	}
 }
 
-func (dh *deviceHandler) setFlowMonitoringIsRunning(uniID uint8, flag bool) {
+func (dh *deviceHandler) StartPerOnuFlowHandlerRoutine(ctx context.Context, uniID uint8) {
+	dh.mutexFlowMonitoringRoutineFlag.Lock()
+	if dh.isFlowMonitoringRoutineActive[uniID] {
+		dh.mutexFlowMonitoringRoutineFlag.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	dh.isFlowMonitoringRoutineActive[uniID] = true
+	dh.flowMonitoringRoutineDone[uniID] = done
+	dh.mutexFlowMonitoringRoutineFlag.Unlock()
+
+	if !dh.runTrackedRoutine(ctx, "PerOnuFlowHandlerRoutine", func(rCtx context.Context) {
+		dh.perOnuFlowHandlerRoutine(uniID, done)
+	}) {
+		dh.finishFlowMonitoringRoutine(uniID, done)
+	}
+}
+
+func (dh *deviceHandler) finishFlowMonitoringRoutine(uniID uint8, done chan struct{}) {
 	dh.mutexFlowMonitoringRoutineFlag.Lock()
 	defer dh.mutexFlowMonitoringRoutineFlag.Unlock()
-	logger.Debugw(context.Background(), "set-flow-monitoring-routine", log.Fields{"device-id": dh.device.Id, "flag": flag})
-	dh.isFlowMonitoringRoutineActive[uniID] = flag
+	if dh.flowMonitoringRoutineDone[uniID] == done {
+		dh.isFlowMonitoringRoutineActive[uniID] = false
+		close(done)
+		dh.flowMonitoringRoutineDone[uniID] = nil
+	}
 }
 
 func (dh *deviceHandler) GetFlowMonitoringIsRunning(uniID uint8) bool {
@@ -5347,9 +5383,9 @@ func (dh *deviceHandler) GetTechProfileInstanceFromParentAdapter(ctx context.Con
 
 // This routine is unique per ONU ID and blocks on flowControlBlock channel for incoming flows
 // Each incoming flow is processed in a synchronous manner, i.e., the flow is processed to completion before picking another
-func (dh *deviceHandler) PerOnuFlowHandlerRoutine(uniID uint8) {
+func (dh *deviceHandler) perOnuFlowHandlerRoutine(uniID uint8, done chan struct{}) {
 	logger.Debugw(context.Background(), "starting-flow-handler-routine", log.Fields{"device-id": dh.DeviceID})
-	dh.setFlowMonitoringIsRunning(uniID, true)
+	defer dh.finishFlowMonitoringRoutine(uniID, done)
 	for {
 		select {
 		// block on the channel to receive an incoming flow
@@ -5422,7 +5458,6 @@ func (dh *deviceHandler) PerOnuFlowHandlerRoutine(uniID uint8) {
 			}
 		case <-dh.stopFlowMonitoringRoutine[uniID]:
 			logger.Infow(context.Background(), "stopping-flow-handler-routine", log.Fields{"device-id": dh.DeviceID})
-			dh.setFlowMonitoringIsRunning(uniID, false)
 			return
 		}
 	}
@@ -5961,6 +5996,7 @@ func (dh *deviceHandler) PrepareForGarbageCollection(ctx context.Context, aDevic
 	dh.flowCbChan = nil
 	dh.stopFlowMonitoringRoutine = nil
 	dh.isFlowMonitoringRoutineActive = nil
+	dh.flowMonitoringRoutineDone = nil
 
 	// Nil out remaining channel references to allow GC
 	dh.stopCollector = nil
