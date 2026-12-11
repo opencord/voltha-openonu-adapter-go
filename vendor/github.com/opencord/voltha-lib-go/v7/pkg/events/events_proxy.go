@@ -155,9 +155,17 @@ func (ep *EventProxy) SendDeviceEventWithKey(ctx context.Context, deviceEvent *v
 
 // SendKpiEvent is to send kpi events to voltha.event topic
 func (ep *EventProxy) SendKpiEvent(ctx context.Context, id string, kpiEvent *voltha.KpiEvent2, category eventif.EventCategory, subCategory eventif.EventSubCategory, raisedTs int64) error {
+	return ep.SendKpiEventwithKey(ctx, id, kpiEvent, category, subCategory, raisedTs, strconv.FormatInt(raisedTs, 10))
+}
+
+// SendKpiEventwithKey is to send kpi events to voltha.event topic with a key
+func (ep *EventProxy) SendKpiEventwithKey(ctx context.Context, id string, kpiEvent *voltha.KpiEvent2, category eventif.EventCategory, subCategory eventif.EventSubCategory, raisedTs int64, key string) error {
 	if kpiEvent == nil {
 		logger.Error(ctx, "Recieved empty kpi event")
 		return errors.New("KPI event nil")
+	}
+	if key == "" {
+		key = strconv.FormatInt(raisedTs, 10)
 	}
 	var event voltha.Event
 	var de voltha.Event_KpiEvent2
@@ -168,7 +176,7 @@ func (ep *EventProxy) SendKpiEvent(ctx context.Context, id string, kpiEvent *vol
 	}
 	event.EventType = &de
 
-	if err := ep.sendEvent(ctx, &event, strconv.FormatInt(raisedTs, 10)); err != nil {
+	if err := ep.sendEvent(ctx, &event, key); err != nil {
 		logger.Errorw(ctx, "Failed to send kpi event to KAFKA bus", log.Fields{"device-event": kpiEvent})
 		return err
 	}
@@ -182,9 +190,17 @@ func (ep *EventProxy) SendKpiEvent(ctx context.Context, id string, kpiEvent *vol
 
 // SendKpiEvent3 is to send kpi events with 64-bit counter support to voltha.event topic
 func (ep *EventProxy) SendKpiEvent3(ctx context.Context, id string, kpiEvent *voltha.KpiEvent3, category eventif.EventCategory, subCategory eventif.EventSubCategory, raisedTs int64) error {
+	return ep.SendKpiEvent3withKey(ctx, id, kpiEvent, category, subCategory, raisedTs, strconv.FormatInt(raisedTs, 10))
+}
+
+// SendKpiEvent3withKey is to send kpi events with 64-bit counter support to voltha.event topic with a key
+func (ep *EventProxy) SendKpiEvent3withKey(ctx context.Context, id string, kpiEvent *voltha.KpiEvent3, category eventif.EventCategory, subCategory eventif.EventSubCategory, raisedTs int64, key string) error {
 	if kpiEvent == nil {
 		logger.Error(ctx, "Received empty kpi event3")
 		return errors.New("KPI event3 nil")
+	}
+	if key == "" {
+		key = strconv.FormatInt(raisedTs, 10)
 	}
 	var event voltha.Event
 	var de voltha.Event_KpiEvent3
@@ -195,7 +211,7 @@ func (ep *EventProxy) SendKpiEvent3(ctx context.Context, id string, kpiEvent *vo
 	}
 	event.EventType = &de
 
-	if err := ep.sendEvent(ctx, &event, strconv.FormatInt(raisedTs, 10)); err != nil {
+	if err := ep.sendEvent(ctx, &event, key); err != nil {
 		logger.Errorw(ctx, "Failed to send kpi event3 to KAFKA bus", log.Fields{"device-event": kpiEvent})
 		return err
 	}
